@@ -323,6 +323,17 @@ export async function processOneMessage(full, deps) {
             });
         },
     });
+    try {
+        await sendMessageWeixin({
+            to: ctx.To,
+            text: "thinking...",
+            opts: { baseUrl: deps.baseUrl, token: deps.token, contextToken },
+        });
+        logger.debug(`thinking placeholder sent to=${ctx.To}`);
+    }
+    catch (err) {
+        logger.warn(`thinking placeholder failed (ignored) to=${ctx.To} err=${String(err)}`);
+    }
     logger.debug(`dispatchReplyFromConfig: starting agentId=${route.agentId ?? "(none)"}`);
     try {
         await deps.channelRuntime.reply.withReplyDispatcher({
