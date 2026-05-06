@@ -1,351 +1,91 @@
-# WeChat
+# openclaw-weixin-patched
 
-[简体中文](./README.zh_CN.md)
+[`@tencent-weixin/openclaw-weixin`](https://www.npmjs.com/package/@tencent-weixin/openclaw-weixin) 的私有补丁版。出发点：
 
-OpenClaw's WeChat channel plugin, supporting login authorization via QR code scanning.
+- openclaw 2026.5.4 + Node v25 组合下，原版在网关进程里跑不起来（两个独立 issue，见下表）
+- 微信渠道没有 `editMessage`，无法做 Telegram 那种"占位 → edit 替换"的 block streaming；用"先发占位 → 再发完整回复"的两条消息近似
 
-## Compatibility
+> 上游 README 的安装/接口协议/CDN 流程仍然适用，已保留为 [`UPSTREAM-README.md`](./UPSTREAM-README.md) / [`UPSTREAM-README.zh_CN.md`](./UPSTREAM-README.zh_CN.md)。
 
-| Plugin Version | OpenClaw Version       | npm dist-tag | Status      |
-|---------------|------------------------|--------------|-------------|
-| 2.0.x         | >=2026.3.22            | `latest`     | Active      |
-| 1.0.x         | >=2026.1.0 <2026.3.22  | `legacy`     | Maintenance |
+## 与上游的差异
 
-> The plugin checks the host version at startup and will refuse to load if the
-> running OpenClaw version is outside the supported range.
+基于 upstream `2.4.1` 打三个本地补丁：
 
-## Prerequisites
+| 类型 | 说明 |
+|------|------|
+| `fix(api)` | 删除 `buildHeaders` 里手工塞的 `Content-Length`，让 undici 自己计算。绕过 openclaw bundled undici 8.2.0 在 `processHeader` 中对出站 Content-Length 的严格校验（`UND_ERR_INVALID_ARG`）|
+| `fix(runtime)` | `pluginRuntime` 单例改为挂在 `globalThis.__openclawWeixinPluginRuntime__`。原版模块作用域单例在 host 把 `register()` 和后续 `import("./monitor/monitor.js")` 解析为两个独立 module 实例时会失效，表现为 `Weixin runtime initialization timeout` + 指数退避重启循环 |
+| `feat(messaging)` | 在 `withReplyDispatcher` 调用前先发一条 `thinking...` 客服消息，dispatch 跑完再正常发完整回复。失败仅 warn 不阻塞主流程 |
 
-[OpenClaw](https://docs.openclaw.ai/install) must be installed (the `openclaw` CLI needs to be available).
+完整 commit 历史：`git log --oneline upstream/v2.4.1..main`。
 
-Check your version: `openclaw --version`
-
-## Quick Install
-
-```bash
-npx -y @tencent-weixin/openclaw-weixin-cli install
-```
-
-## Manual Installation
-
-If the quick install doesn't work, follow these steps manually:
-
-### 1. Install the plugin
+## 安装到 openclaw
 
 ```bash
-openclaw plugins install "@tencent-weixin/openclaw-weixin"
-```
-
-### 2. Enable the plugin
-
-```bash
-openclaw config set plugins.entries.openclaw-weixin.enabled true
-```
-
-### 3. QR code login
-
-```bash
-openclaw channels login --channel openclaw-weixin
-```
-
-A QR code will appear in the terminal. Scan it with your phone and confirm the authorization. Once confirmed, the login credentials will be saved locally automatically — no further action is needed.
-
-### 4. Restart the gateway
-
-```bash
+openclaw plugins install git+ssh://git@github.com:icyw123/openclaw-weixin-patched.git#v2.4.1-patched.1 --force --pin
 openclaw gateway restart
 ```
 
-## Adding More WeChat Accounts
+`--pin` 会把当前 commit hash 写进 `~/.openclaw/plugins/installs.json`，`plugins update --all` 不会无端覆盖。包名（`@tencent-weixin/openclaw-weixin`）和 pluginId（`openclaw-weixin`）保持上游一致，所以 `openclaw.json` / channel 配置完全不用动。
+
+## 验证补丁是否落地
 
 ```bash
-openclaw channels login --channel openclaw-weixin
+grep -c 'thinking...' \
+  ~/.openclaw/npm/node_modules/@tencent-weixin/openclaw-weixin/dist/src/messaging/process-message.js   # ≥ 1
+
+grep -c '__openclawWeixinPluginRuntime__' \
+  ~/.openclaw/npm/node_modules/@tencent-weixin/openclaw-weixin/dist/src/runtime.js                      # ≥ 3
+
+grep -c '"Content-Length"' \
+  ~/.openclaw/npm/node_modules/@tencent-weixin/openclaw-weixin/dist/src/api/api.js                      # 0
 ```
 
-Each QR code login creates a new account entry, supporting multiple WeChat accounts online simultaneously.
+启动后 `~/.openclaw/logs/gateway.log` 里有 `weixin monitor started` 即正常。
 
-## Multi-Account Context Isolation
+## Tag 约定
 
-By default, DMs can share one session bucket. For **multiple logged-in WeChat accounts**, isolate by account + channel + sender:
+| Tag | 含义 |
+|-----|------|
+| `upstream/vX.Y.Z` | 标记某次上游 pristine import 的 commit；rebase 用 |
+| `vX.Y.Z-patched.N` | 上游 X.Y.Z 加上本仓库补丁的第 N 个发布；openclaw 安装锁这个 |
+
+## 上游升级流程
+
+上游发了新版本（比如 `2.4.2`）时：
 
 ```bash
-openclaw config set session.dmScope per-account-channel-peer
-```
-
-## Custom BotAgent (optional)
-
-Every outbound request to the WeChat backend carries a self-declared `bot_agent`
-identifier — analogous to an HTTP `User-Agent` — used for log attribution and
-monitoring aggregation. The default is `OpenClaw`. Declaring your own app name
-makes it much easier to trace your traffic in backend logs.
-
-Add one line to `openclaw.json`:
-
-```json
-{
-  "channels": {
-    "openclaw-weixin": {
-      "botAgent": "MyBot/1.2.0"
-    }
-  }
-}
-```
-
-**Format** (UA-style):
-
-- One or more `Name/Version` tokens, space-separated
-- Each token may optionally be followed by ` (comment)`
-- ASCII only; total length ≤ 256 bytes
-- Invalid tokens are silently dropped during sanitization; falls back to
-  `OpenClaw` if nothing valid remains
-
-Examples that pass through unchanged:
-
-- `MyBot/1.2.0`
-- `MyBot/1.2.0 (region=cn;env=prod)`
-- `MyBot/1.2.0 LangChain/0.3.5`
-- `MyBot/1.2.0-rc.1+build.5`
-
-**Note**: `bot_agent` is for observability only — it is not used for
-authentication or routing. All registered agents on this plugin instance
-currently share the same `botAgent` declaration; per-agent overrides may be
-added in a future version if needed.
-
-## Backend API Protocol
-
-This plugin communicates with the backend gateway via HTTP JSON API. Developers integrating with their own backend need to implement the following interfaces.
-
-All endpoints use `POST` with JSON request and response bodies. Common request headers:
-
-| Header | Description |
-|--------|-------------|
-| `Content-Type` | `application/json` |
-| `AuthorizationType` | Fixed value `ilink_bot_token` |
-| `Authorization` | `Bearer <token>` (obtained after login) |
-| `X-WECHAT-UIN` | Base64-encoded random uint32 |
-
-### Endpoint List
-
-| Endpoint | Path | Description |
-|----------|------|-------------|
-| getUpdates | `getupdates` | Long-poll for new messages |
-| sendMessage | `sendmessage` | Send a message (text/image/video/file) |
-| getUploadUrl | `getuploadurl` | Get CDN upload pre-signed URL |
-| getConfig | `getconfig` | Get account config (typing ticket, etc.) |
-| sendTyping | `sendtyping` | Send/cancel typing status indicator |
-
-### getUpdates
-
-Long-polling endpoint. The server responds when new messages arrive or on timeout.
-
-**Request body:**
-
-```json
-{
-  "get_updates_buf": ""
-}
-```
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `get_updates_buf` | `string` | Sync cursor from the previous response; empty string for the first request |
-
-**Response body:**
-
-```json
-{
-  "ret": 0,
-  "msgs": [...],
-  "get_updates_buf": "<new cursor>",
-  "longpolling_timeout_ms": 35000
-}
-```
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `ret` | `number` | Return code, `0` = success |
-| `errcode` | `number?` | Error code (e.g., `-14` = session timeout) |
-| `errmsg` | `string?` | Error description |
-| `msgs` | `WeixinMessage[]` | Message list (structure below) |
-| `get_updates_buf` | `string` | New sync cursor to pass in the next request |
-| `longpolling_timeout_ms` | `number?` | Server-suggested long-poll timeout for the next request (ms) |
-
-### sendMessage
-
-Send a message to a user.
-
-**Request body:**
-
-```json
-{
-  "msg": {
-    "to_user_id": "<target user ID>",
-    "context_token": "<conversation context token>",
-    "item_list": [
-      {
-        "type": 1,
-        "text_item": { "text": "Hello" }
-      }
-    ]
-  }
-}
-```
-
-### getUploadUrl
-
-Get CDN upload pre-signed parameters. Call this endpoint before uploading a file to obtain `upload_param` and `thumb_upload_param`.
-
-**Request body:**
-
-```json
-{
-  "filekey": "<file identifier>",
-  "media_type": 1,
-  "to_user_id": "<target user ID>",
-  "rawsize": 12345,
-  "rawfilemd5": "<plaintext MD5>",
-  "filesize": 12352,
-  "thumb_rawsize": 1024,
-  "thumb_rawfilemd5": "<thumbnail plaintext MD5>",
-  "thumb_filesize": 1040
-}
-```
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `media_type` | `number` | `1` = IMAGE, `2` = VIDEO, `3` = FILE |
-| `rawsize` | `number` | Original file plaintext size |
-| `rawfilemd5` | `string` | Original file plaintext MD5 |
-| `filesize` | `number` | Ciphertext size after AES-128-ECB encryption |
-| `thumb_rawsize` | `number?` | Thumbnail plaintext size (required for IMAGE/VIDEO) |
-| `thumb_rawfilemd5` | `string?` | Thumbnail plaintext MD5 (required for IMAGE/VIDEO) |
-| `thumb_filesize` | `number?` | Thumbnail ciphertext size (required for IMAGE/VIDEO) |
-
-**Response body:**
-
-```json
-{
-  "upload_param": "<original image upload encrypted parameters>",
-  "thumb_upload_param": "<thumbnail upload encrypted parameters>"
-}
-```
-
-### getConfig
-
-Get account configuration, including the typing ticket.
-
-**Request body:**
-
-```json
-{
-  "ilink_user_id": "<user ID>",
-  "context_token": "<optional, conversation context token>"
-}
-```
-
-**Response body:**
-
-```json
-{
-  "ret": 0,
-  "typing_ticket": "<base64-encoded typing ticket>"
-}
-```
-
-### sendTyping
-
-Send or cancel the typing status indicator.
-
-**Request body:**
-
-```json
-{
-  "ilink_user_id": "<user ID>",
-  "typing_ticket": "<obtained from getConfig>",
-  "status": 1
-}
-```
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `status` | `number` | `1` = typing, `2` = cancel typing |
-
-### Message Structure
-
-#### WeixinMessage
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `seq` | `number?` | Message sequence number |
-| `message_id` | `number?` | Unique message ID |
-| `from_user_id` | `string?` | Sender ID |
-| `to_user_id` | `string?` | Receiver ID |
-| `create_time_ms` | `number?` | Creation timestamp (ms) |
-| `session_id` | `string?` | Session ID |
-| `message_type` | `number?` | `1` = USER, `2` = BOT |
-| `message_state` | `number?` | `0` = NEW, `1` = GENERATING, `2` = FINISH |
-| `item_list` | `MessageItem[]?` | Message content list |
-| `context_token` | `string?` | Conversation context token, must be passed back when replying |
-
-#### MessageItem
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `type` | `number` | `1` TEXT, `2` IMAGE, `3` VOICE, `4` FILE, `5` VIDEO |
-| `text_item` | `{ text: string }?` | Text content |
-| `image_item` | `ImageItem?` | Image (with CDN reference and AES key) |
-| `voice_item` | `VoiceItem?` | Voice (SILK encoded) |
-| `file_item` | `FileItem?` | File attachment |
-| `video_item` | `VideoItem?` | Video |
-| `ref_msg` | `RefMessage?` | Referenced message |
-
-#### CDN Media Reference (CDNMedia)
-
-All media types (image/voice/file/video) are transferred via CDN using AES-128-ECB encryption:
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `encrypt_query_param` | `string?` | Encrypted parameters for CDN download/upload |
-| `aes_key` | `string?` | Base64-encoded AES-128 key |
-
-### CDN Upload Flow
-
-1. Calculate the file's plaintext size, MD5, and ciphertext size after AES-128-ECB encryption
-2. If a thumbnail is needed (image/video), calculate the thumbnail's plaintext and ciphertext parameters as well
-3. Call `getUploadUrl` to get `upload_param` (and `thumb_upload_param`)
-4. Encrypt the file content with AES-128-ECB and PUT upload to the CDN URL
-5. Encrypt and upload the thumbnail in the same way
-6. Use the returned `encrypt_query_param` to construct a `CDNMedia` reference, include it in the `MessageItem`, and send
-
-> For complete type definitions, see [`src/api/types.ts`](src/api/types.ts). For API call implementations, see [`src/api/api.ts`](src/api/api.ts).
-
-## Uninstall
-
-```bash
-openclaw plugins uninstall @tencent-weixin/openclaw-weixin
-```
-
-## Troubleshooting
-
-### "requires OpenClaw >=2026.3.22" error
-
-Your OpenClaw version is too old for this plugin version. Check with:
-
-```bash
-openclaw --version
-```
-
-Install the legacy plugin line instead:
-
-```bash
-openclaw plugins install @tencent-weixin/openclaw-weixin@legacy
-```
-
-### Channel shows "OK" but doesn't connect
-
-Ensure `plugins.entries.openclaw-weixin.enabled` is `true` in `~/.openclaw/openclaw.json`:
-
-```bash
-openclaw config set plugins.entries.openclaw-weixin.enabled true
+cd ~/Projects/openclaw-weixin-patched
+
+# 1. 在 detached HEAD 上准备新的 pristine 基线
+git checkout --detach upstream/v2.4.1
+rsync -a --delete --exclude='.git' --exclude='node_modules' --exclude='*.orig' \
+  ~/.openclaw/npm/node_modules/@tencent-weixin/openclaw-weixin/  ./
+# 上一步前提：先用官方源装一次新版本到 ~/.openclaw 拿 pristine
+git add -A && git commit -m "Import @tencent-weixin/openclaw-weixin@2.4.2 (pristine upstream)"
+git tag upstream/v2.4.2
+
+# 2. 把三个补丁 rebase 到新基线
+git checkout main
+git rebase upstream/v2.4.2          # 按提示处理冲突
+
+# 3. 发布新 patched tag
+git tag v2.4.2-patched.1
+git push --tags origin main
+
+# 4. 让本机切到新版本
+openclaw plugins install git+ssh://git@github.com:icyw123/openclaw-weixin-patched.git#v2.4.2-patched.1 --force --pin
 openclaw gateway restart
 ```
+
+## 应该上报上游的 issue
+
+补丁 1 和补丁 2 本质上都是上游问题：
+- (a) `buildHeaders` 不该手工塞 `Content-Length`，新版 undici 拒收
+- (b) 模块作用域单例在 openclaw 多实例 loader 下不可靠
+
+哪天上游修了，本仓库相应补丁直接 drop 即可。
+
+## License
+
+继承上游 MIT，见 [`LICENSE`](./LICENSE)。新增的 fork 改动同样遵循 MIT。
