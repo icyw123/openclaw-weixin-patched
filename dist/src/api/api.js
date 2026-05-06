@@ -161,7 +161,6 @@ function buildHeaders(opts) {
     const headers = {
         "Content-Type": "application/json",
         AuthorizationType: "ilink_bot_token",
-        "Content-Length": String(Buffer.byteLength(opts.body, "utf-8")),
         "X-WECHAT-UIN": randomWechatUin(),
         ...buildCommonHeaders(),
     };
